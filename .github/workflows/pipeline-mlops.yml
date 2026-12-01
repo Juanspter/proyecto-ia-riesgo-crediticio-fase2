@@ -88,7 +88,7 @@ jobs:
       - name: Construir imagen Docker versionada
         run: |
           VERSION=$(python -c 'import json; print(json.load(open("evidencias_fase3/registro_modelo.json"))["version"])')
-          docker build -t "riesgo-crediticio-demo:$VERSION" .
+          docker build -f Dockerfile.mlops -t "riesgo-crediticio-demo:$VERSION" .
           docker image inspect "riesgo-crediticio-demo:$VERSION" > evidencias_fase3/imagen_docker.json
 
       - name: Reconciliar estado GitOps
@@ -127,11 +127,70 @@ jobs:
           print("Recuperacion del estado deseado verificada")
           PY
 
+      - name: Verificar integridad SHA256 del modelo desplegado
+        run: |
+          python - <<'PY'
+          import json
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          registro = json.loads(
+              Path("evidencias_fase3/registro_modelo.json").read_text()
+          )
+
+          hash_esperado = registro["sha256"]
+
+          hash_contenedor = subprocess.check_output(
+              [
+                  "docker", "exec",
+                  "riesgo-crediticio-staging",
+                  "sha256sum",
+                  "/srv/model/credit_model.joblib"
+              ],
+              text=True
+          ).split()[0]
+
+          hash_meta_local = hashlib.sha256(
+              Path("model/metadata.json").read_bytes()
+          ).hexdigest()
+
+          hash_meta_contenedor = subprocess.check_output(
+              [
+                  "docker", "exec",
+                  "riesgo-crediticio-staging",
+                  "sha256sum",
+                  "/srv/model/metadata.json"
+              ],
+              text=True
+          ).split()[0]
+
+          resultado = {
+              "version": registro["version"],
+              "sha256_esperado": hash_esperado,
+              "sha256_contenedor": hash_contenedor,
+              "modelo_identico": hash_esperado == hash_contenedor,
+              "metadatos_identicos": hash_meta_local == hash_meta_contenedor
+          }
+
+          Path("evidencias_fase3/integridad_despliegue.json").write_text(
+              json.dumps(resultado, indent=4)
+          )
+
+          print(json.dumps(resultado, indent=4))
+
+          assert resultado["modelo_identico"], "Modelo diferente al registrado"
+          assert resultado["metadatos_identicos"], "Metadatos diferentes"
+
+          print("INTEGRIDAD DEL DESPLIEGUE VERIFICADA")
+          PY
+
       - name: Verificar umbral desplegado en API
         run: |
           python - <<'PY'
           import json
           import urllib.request
+          from pathlib import Path
 
           with urllib.request.urlopen(
               "http://127.0.0.1:8000/model-info",
@@ -142,12 +201,25 @@ jobs:
           with open("model/metadata.json") as archivo:
               meta_local = json.load(archivo)
 
-          assert float(meta_api["umbral_demo"]) == float(
-              meta_local["umbral_demo"]
-          ), "El umbral desplegado no coincide con el evaluado"
+          resultado = {
+              "umbral_evaluado": float(meta_local["umbral_demo"]),
+              "umbral_desplegado": float(meta_api["umbral_demo"])
+          }
 
-          print("Umbral desplegado:", meta_api["umbral_demo"])
-          print("Consistencia del umbral verificada")
+          resultado["coincide"] = (
+              resultado["umbral_evaluado"]
+              == resultado["umbral_desplegado"]
+          )
+
+          Path("evidencias_fase3/consistencia_umbral.json").write_text(
+              json.dumps(resultado, indent=4)
+          )
+
+          print(json.dumps(resultado, indent=4))
+
+          assert resultado["coincide"], "El umbral desplegado no coincide con el evaluado"
+
+          print("CONSISTENCIA DEL UMBRAL VERIFICADA")
           PY
 
       - name: Monitorear API y objetivos operativos

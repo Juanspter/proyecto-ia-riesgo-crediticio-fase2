@@ -60,7 +60,13 @@ modelo = joblib.load(
 # Generar predicciones
 probabilidades = modelo.predict_proba(X_test)[:, 1]
 
-umbral = 0.50
+meta = json.loads(
+    (ROOT / "model" / "metadata.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+umbral = float(meta["umbral_demo"])
 
 predicciones = (
     probabilidades >= umbral

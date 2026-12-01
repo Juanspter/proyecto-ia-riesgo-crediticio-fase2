@@ -72,11 +72,18 @@ jobs:
             --ignore=tests/test_frontend_playwright.py \
             --junitxml=evidencias_fase3/pruebas.xml
 
+      - name: Optimizar umbral mediante validacion cruzada
+        run: python -m mlops.optimizar_umbral
+
       - name: Evaluar modelo y Quality Gate
         run: python -m mlops.evaluar_modelo
 
       - name: Registrar modelo en MLflow
         run: python -m mlops.registrar_modelo
+
+      - name: Conservar metadatos optimizados
+        run: |
+          cp model/metadata.json evidencias_fase3/metadata.json
 
       - name: Construir imagen Docker versionada
         run: |
@@ -118,6 +125,29 @@ jobs:
           assert resultado["estado_deseado_aplicado"]
           assert resultado["healthcheck"]
           print("Recuperacion del estado deseado verificada")
+          PY
+
+      - name: Verificar umbral desplegado en API
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+
+          with urllib.request.urlopen(
+              "http://127.0.0.1:8000/model-info",
+              timeout=10
+          ) as respuesta:
+              meta_api = json.loads(respuesta.read())
+
+          with open("model/metadata.json") as archivo:
+              meta_local = json.load(archivo)
+
+          assert float(meta_api["umbral_demo"]) == float(
+              meta_local["umbral_demo"]
+          ), "El umbral desplegado no coincide con el evaluado"
+
+          print("Umbral desplegado:", meta_api["umbral_demo"])
+          print("Consistencia del umbral verificada")
           PY
 
       - name: Monitorear API y objetivos operativos

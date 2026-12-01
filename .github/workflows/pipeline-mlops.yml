@@ -1,0 +1,151 @@
+name: Pipeline MLOps GitOps Fase III
+
+on:
+  push:
+    branches:
+      - fase3-mlops
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mlops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Obtener codigo fuente
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install "mlflow>=2.17,<4" pyyaml
+          pip check
+
+      - name: Preparar evidencias
+        run: |
+          mkdir -p evidencias_fase3
+          pip freeze > evidencias_fase3/dependencias.txt
+
+      - name: Validar sintaxis del codigo
+        run: python -m compileall app model mlops gitops tests
+
+      - name: Validar datos sinteticos
+        run: python -m mlops.validar_datos
+
+      - name: Probar rechazo de datos invalidos
+        run: |
+          python - <<'PY'
+          import numpy as np
+          from mlops.validar_datos import validar_datos
+
+          X = np.zeros((100, 12))
+          y = np.tile([0, 1], 50)
+
+          assert validar_datos(X, y)["estado"] == "APROBADO"
+          assert validar_datos(X[:, :3], y)["estado"] == "RECHAZADO"
+
+          X[0, 0] = np.nan
+          assert validar_datos(X, y)["estado"] == "RECHAZADO"
+
+          print("Pruebas de calidad de datos satisfactorias")
+          PY
+
+      - name: Entrenar Random Forest
+        run: python -m model.train
+
+      - name: Ejecutar pruebas Python
+        run: |
+          python -m pytest -q \
+            --ignore=tests/test_frontend_playwright.py \
+            --junitxml=evidencias_fase3/pruebas.xml
+
+      - name: Evaluar modelo y Quality Gate
+        run: python -m mlops.evaluar_modelo
+
+      - name: Registrar modelo en MLflow
+        run: python -m mlops.registrar_modelo
+
+      - name: Construir imagen Docker versionada
+        run: |
+          VERSION=$(python -c 'import json; print(json.load(open("evidencias_fase3/registro_modelo.json"))["version"])')
+          docker build -t "riesgo-crediticio-demo:$VERSION" .
+          docker image inspect "riesgo-crediticio-demo:$VERSION" > evidencias_fase3/imagen_docker.json
+
+      - name: Reconciliar estado GitOps
+        run: python -m gitops.reconciliar
+
+      - name: Verificar reconciliacion sin cambios
+        run: |
+          python -m gitops.reconciliar
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          archivos = sorted(
+              Path("evidencias_fase3").glob("reconciliacion_*.json")
+          )
+          resultado = json.loads(archivos[-1].read_text())
+          assert resultado["accion"] == "SIN_CAMBIOS"
+          print("Idempotencia GitOps verificada")
+          PY
+
+      - name: Simular desviacion y reconciliar
+        run: |
+          docker stop riesgo-crediticio-staging
+          python -m gitops.reconciliar
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          archivos = sorted(
+              Path("evidencias_fase3").glob("reconciliacion_*.json")
+          )
+          resultado = json.loads(archivos[-1].read_text())
+          assert resultado["desviacion_detectada"]
+          assert resultado["estado_deseado_aplicado"]
+          assert resultado["healthcheck"]
+          print("Recuperacion del estado deseado verificada")
+          PY
+
+      - name: Monitorear API y objetivos operativos
+        run: python -m mlops.monitorear
+
+      - name: Ejecutar auditoria automatizada
+        run: python -m mlops.auditar
+
+      - name: Guardar evidencias Docker
+        if: always()
+        run: |
+          mkdir -p evidencias_fase3
+          docker ps -a > evidencias_fase3/contenedores.txt
+          docker images > evidencias_fase3/imagenes.txt
+          docker logs riesgo-crediticio-staging \
+            > evidencias_fase3/docker_logs.txt 2>&1 || true
+
+      - name: Publicar evidencias descargables
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-fase3-mlops
+          path: |
+            evidencias_fase3/
+            mlruns/
+            mlartifacts/
+          retention-days: 90
+
+      - name: Detener contenedor de pruebas
+        if: always()
+        run: docker rm -f riesgo-crediticio-staging || true

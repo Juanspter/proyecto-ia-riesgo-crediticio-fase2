@@ -19,7 +19,9 @@ spec:
   model:
     algorithm: RandomForest
     artifact: model/credit_model.joblib
-    threshold: 0.50
+    metadata: model/metadata.json
+    threshold_source: metadata.json
+    threshold_key: umbral_demo
     features: 12
     require_quality_gate: true
 

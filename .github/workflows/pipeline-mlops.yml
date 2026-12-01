@@ -1,0 +1,253 @@
+name: Pipeline MLOps GitOps Fase III
+
+on:
+  push:
+    branches:
+      - fase3-mlops
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mlops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Obtener codigo fuente
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install "mlflow>=2.17,<4" pyyaml
+          pip check
+
+      - name: Preparar evidencias
+        run: |
+          mkdir -p evidencias_fase3
+          pip freeze > evidencias_fase3/dependencias.txt
+
+      - name: Validar sintaxis del codigo
+        run: python -m compileall app model mlops gitops tests
+
+      - name: Validar datos sinteticos
+        run: python -m mlops.validar_datos
+
+      - name: Probar rechazo de datos invalidos
+        run: |
+          python - <<'PY'
+          import numpy as np
+          from mlops.validar_datos import validar_datos
+
+          X = np.zeros((100, 12))
+          y = np.tile([0, 1], 50)
+
+          assert validar_datos(X, y)["estado"] == "APROBADO"
+          assert validar_datos(X[:, :3], y)["estado"] == "RECHAZADO"
+
+          X[0, 0] = np.nan
+          assert validar_datos(X, y)["estado"] == "RECHAZADO"
+
+          print("Pruebas de calidad de datos satisfactorias")
+          PY
+
+      - name: Entrenar Random Forest
+        run: python -m model.train
+
+      - name: Ejecutar pruebas Python
+        run: |
+          python -m pytest -q \
+            --ignore=tests/test_frontend_playwright.py \
+            --junitxml=evidencias_fase3/pruebas.xml
+
+      - name: Optimizar umbral mediante validacion cruzada
+        run: python -m mlops.optimizar_umbral
+
+      - name: Evaluar modelo y Quality Gate
+        run: python -m mlops.evaluar_modelo
+
+      - name: Registrar modelo en MLflow
+        run: python -m mlops.registrar_modelo
+
+      - name: Conservar metadatos optimizados
+        run: |
+          cp model/metadata.json evidencias_fase3/metadata.json
+
+      - name: Construir imagen Docker versionada
+        run: |
+          VERSION=$(python -c 'import json; print(json.load(open("evidencias_fase3/registro_modelo.json"))["version"])')
+          docker build -f Dockerfile.mlops -t "riesgo-crediticio-demo:$VERSION" .
+          docker image inspect "riesgo-crediticio-demo:$VERSION" > evidencias_fase3/imagen_docker.json
+
+      - name: Reconciliar estado GitOps
+        run: python -m gitops.reconciliar
+
+      - name: Verificar reconciliacion sin cambios
+        run: |
+          python -m gitops.reconciliar
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          archivos = sorted(
+              Path("evidencias_fase3").glob("reconciliacion_*.json")
+          )
+          resultado = json.loads(archivos[-1].read_text())
+          assert resultado["accion"] == "SIN_CAMBIOS"
+          print("Idempotencia GitOps verificada")
+          PY
+
+      - name: Simular desviacion y reconciliar
+        run: |
+          docker stop riesgo-crediticio-staging
+          python -m gitops.reconciliar
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          archivos = sorted(
+              Path("evidencias_fase3").glob("reconciliacion_*.json")
+          )
+          resultado = json.loads(archivos[-1].read_text())
+          assert resultado["desviacion_detectada"]
+          assert resultado["estado_deseado_aplicado"]
+          assert resultado["healthcheck"]
+          print("Recuperacion del estado deseado verificada")
+          PY
+
+      - name: Verificar integridad SHA256 del modelo desplegado
+        run: |
+          python - <<'PY'
+          import json
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          registro = json.loads(
+              Path("evidencias_fase3/registro_modelo.json").read_text()
+          )
+
+          hash_esperado = registro["sha256"]
+
+          hash_contenedor = subprocess.check_output(
+              [
+                  "docker", "exec",
+                  "riesgo-crediticio-staging",
+                  "sha256sum",
+                  "/srv/model/credit_model.joblib"
+              ],
+              text=True
+          ).split()[0]
+
+          hash_meta_local = hashlib.sha256(
+              Path("model/metadata.json").read_bytes()
+          ).hexdigest()
+
+          hash_meta_contenedor = subprocess.check_output(
+              [
+                  "docker", "exec",
+                  "riesgo-crediticio-staging",
+                  "sha256sum",
+                  "/srv/model/metadata.json"
+              ],
+              text=True
+          ).split()[0]
+
+          resultado = {
+              "version": registro["version"],
+              "sha256_esperado": hash_esperado,
+              "sha256_contenedor": hash_contenedor,
+              "modelo_identico": hash_esperado == hash_contenedor,
+              "metadatos_identicos": hash_meta_local == hash_meta_contenedor
+          }
+
+          Path("evidencias_fase3/integridad_despliegue.json").write_text(
+              json.dumps(resultado, indent=4)
+          )
+
+          print(json.dumps(resultado, indent=4))
+
+          assert resultado["modelo_identico"], "Modelo diferente al registrado"
+          assert resultado["metadatos_identicos"], "Metadatos diferentes"
+
+          print("INTEGRIDAD DEL DESPLIEGUE VERIFICADA")
+          PY
+
+      - name: Verificar umbral desplegado en API
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          with urllib.request.urlopen(
+              "http://127.0.0.1:8000/model-info",
+              timeout=10
+          ) as respuesta:
+              meta_api = json.loads(respuesta.read())
+
+          with open("model/metadata.json") as archivo:
+              meta_local = json.load(archivo)
+
+          resultado = {
+              "umbral_evaluado": float(meta_local["umbral_demo"]),
+              "umbral_desplegado": float(meta_api["umbral_demo"])
+          }
+
+          resultado["coincide"] = (
+              resultado["umbral_evaluado"]
+              == resultado["umbral_desplegado"]
+          )
+
+          Path("evidencias_fase3/consistencia_umbral.json").write_text(
+              json.dumps(resultado, indent=4)
+          )
+
+          print(json.dumps(resultado, indent=4))
+
+          assert resultado["coincide"], "El umbral desplegado no coincide con el evaluado"
+
+          print("CONSISTENCIA DEL UMBRAL VERIFICADA")
+          PY
+
+      - name: Monitorear API y objetivos operativos
+        run: python -m mlops.monitorear
+
+      - name: Ejecutar auditoria automatizada
+        run: python -m mlops.auditar
+
+      - name: Guardar evidencias Docker
+        if: always()
+        run: |
+          mkdir -p evidencias_fase3
+          docker ps -a > evidencias_fase3/contenedores.txt
+          docker images > evidencias_fase3/imagenes.txt
+          docker logs riesgo-crediticio-staging \
+            > evidencias_fase3/docker_logs.txt 2>&1 || true
+
+      - name: Publicar evidencias descargables
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-fase3-mlops
+          path: |
+            evidencias_fase3/
+            mlruns/
+            mlartifacts/
+          retention-days: 90
+
+      - name: Detener contenedor de pruebas
+        if: always()
+        run: docker rm -f riesgo-crediticio-staging || true

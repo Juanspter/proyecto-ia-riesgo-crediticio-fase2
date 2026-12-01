@@ -1,0 +1,51 @@
+apiVersion: mlops/v1
+kind: Deployment
+
+metadata:
+  name: riesgo-crediticio
+  environment: staging
+  project: fase3-mlops
+
+spec:
+  image: riesgo-crediticio-demo
+  container_name: riesgo-crediticio-staging
+
+  replicas: 1
+
+  ports:
+    host: 8000
+    container: 8000
+
+  model:
+    algorithm: RandomForest
+    artifact: model/credit_model.joblib
+    threshold: 0.50
+    features: 12
+    require_quality_gate: true
+
+  resources:
+    cpu: 1
+    memory: 512m
+
+  healthcheck:
+    path: /docs
+    expected_status: 200
+    timeout_seconds: 60
+
+  monitoring:
+    enabled: true
+    latency_p95_ms: 300
+    availability_slo: 0.995
+    error_rate_max: 0.01
+    psi_threshold: 0.20
+
+  governance:
+    synthetic_data_only: true
+    human_approval_required: true
+    production_authorized: false
+    traceability_required: true
+
+  deployment:
+    strategy: recreate
+    rollback_enabled: true
+    reconciliation_enabled: true
